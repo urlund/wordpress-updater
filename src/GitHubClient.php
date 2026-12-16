@@ -22,6 +22,20 @@ class GitHubClient
     private $packageFile;
 
     /**
+     * Per-request memo for get_metadata(). Unset = not resolved; false = resolved null.
+     *
+     * @var object|false|null
+     */
+    private $metadataMemo;
+
+    /**
+     * Per-request memo for get_data(). Unset = not resolved; false = resolved null.
+     *
+     * @var array|false|null
+     */
+    private $dataMemo;
+
+    /**
      * @param string $repository
      * @param array  $config
      * @param string $packageType plugin|theme
@@ -56,6 +70,20 @@ class GitHubClient
      * @return object|null
      */
     public function get_metadata()
+    {
+        if ($this->metadataMemo !== null) {
+            return $this->metadataMemo === false ? null : $this->metadataMemo;
+        }
+
+        $result = $this->resolve_metadata();
+        $this->metadataMemo = $result === null ? false : $result;
+        return $result;
+    }
+
+    /**
+     * @return object|null
+     */
+    private function resolve_metadata()
     {
         $data = $this->get_data();
         if (empty($data)) {
@@ -99,7 +127,27 @@ class GitHubClient
      */
     public function get_data()
     {
+        if ($this->dataMemo !== null) {
+            return $this->dataMemo === false ? null : $this->dataMemo;
+        }
+
+        $result = $this->fetch_data();
+        $this->dataMemo = $result === null ? false : $result;
+        return $result;
+    }
+
+    /**
+     * @return array|null
+     */
+    private function fetch_data()
+    {
         $cache_key = $this->cache_key('');
+        $err_key = $this->error_cache_key('');
+
+        if ($this->has_error_cache($err_key)) {
+            return null;
+        }
+
         $transient = get_transient($cache_key);
         if (empty($transient)) {
             $headers = array('Accept' => 'application/json');
@@ -116,9 +164,11 @@ class GitHubClient
             );
 
             if (is_wp_error($transient) || !isset($transient['response']['code']) || (int) $transient['response']['code'] !== 200 || empty($transient['body'])) {
+                $this->set_error_cache($err_key);
                 return $this->handle_api_error($transient, 'fetching latest release data');
             }
 
+            delete_transient($err_key);
             set_transient($cache_key, $transient, $this->config['cache_duration']);
         }
 
@@ -129,6 +179,7 @@ class GitHubClient
             $this->log_error('Invalid or empty GitHub API response', array(
                 'json_error' => json_last_error_msg(),
             ));
+            $this->set_error_cache($err_key);
             return null;
         }
 
@@ -322,14 +373,39 @@ class GitHubClient
 
     public function clear_cache()
     {
+        $this->metadataMemo = null;
+        $this->dataMemo = null;
         delete_transient($this->cache_key(''));
         delete_transient($this->cache_key('_json'));
         delete_transient($this->cache_key('_release'));
+        delete_transient($this->error_cache_key(''));
+        delete_transient($this->error_cache_key('_json'));
+        delete_transient($this->error_cache_key('_release'));
     }
 
     private function cache_key($suffix)
     {
         return 'upgrade_wp_github_api_' . $this->packageType . '_' . $this->config['slug'] . $suffix;
+    }
+
+    private function error_cache_key($suffix)
+    {
+        return $this->cache_key($suffix . '_err');
+    }
+
+    private function error_cache_duration()
+    {
+        return (int) ($this->config['error_cache_duration'] ?? 900);
+    }
+
+    private function has_error_cache($err_key)
+    {
+        return get_transient($err_key) !== false;
+    }
+
+    private function set_error_cache($err_key)
+    {
+        set_transient($err_key, 1, $this->error_cache_duration());
     }
 
     /**
@@ -343,16 +419,24 @@ class GitHubClient
         }
 
         $cache_key = $this->cache_key('_json');
+        $err_key = $this->error_cache_key('_json');
+
+        if ($this->has_error_cache($err_key)) {
+            return null;
+        }
+
         $transient = get_transient($cache_key);
         if (!empty($transient)) {
             return (object) $transient;
         }
 
+        $attempted = false;
         foreach ($data['assets'] as $asset) {
             if (strtolower($asset['name']) !== self::RELEASE_JSON) {
                 continue;
             }
 
+            $attempted = true;
             $response = $this->request_release_asset($asset);
 
             if (is_wp_error($response) || !isset($response['response']['code']) || (int) $response['response']['code'] !== 200) {
@@ -387,8 +471,13 @@ class GitHubClient
                 'sections' => array(),
             );
             $json_data = array_merge($defaults, $json_data);
+            delete_transient($err_key);
             set_transient($cache_key, $json_data, $this->config['cache_duration']);
             return (object) $json_data;
+        }
+
+        if ($attempted) {
+            $this->set_error_cache($err_key);
         }
 
         return null;
@@ -403,6 +492,12 @@ class GitHubClient
         global $wp_filesystem;
 
         $cache_key = $this->cache_key('_release');
+        $err_key = $this->error_cache_key('_release');
+
+        if ($this->has_error_cache($err_key)) {
+            return false;
+        }
+
         $transient = get_transient($cache_key);
         if (!empty($transient)) {
             return (object) $transient;
@@ -412,17 +507,26 @@ class GitHubClient
             require_once ABSPATH . 'wp-admin/includes/file.php';
         }
         if (!function_exists('WP_Filesystem') || !WP_Filesystem()) {
+            $this->set_error_cache($err_key);
             return false;
         }
 
         $asset = $this->find_zip_asset();
         if (!empty($asset)) {
             $temp_file = $this->download_asset_to_file($asset);
+        } elseif (!empty($this->config['auth'])) {
+            // Private repos: browser_download_url 404s with fine-grained PATs.
+            $this->log_error('ZIP asset not found for authenticated download', array(
+                'repository' => $this->repository,
+            ));
+            $this->set_error_cache($err_key);
+            return false;
         } else {
             $temp_file = download_url($download_link);
         }
         if (is_wp_error($temp_file)) {
             $this->log_error('Failed to download ZIP', array('error' => $temp_file->get_error_message()));
+            $this->set_error_cache($err_key);
             return false;
         }
 
@@ -430,6 +534,7 @@ class GitHubClient
         if (is_wp_error($validation_result)) {
             unlink($temp_file);
             $this->log_error('ZIP validation failed', array('error' => $validation_result->get_error_message()));
+            $this->set_error_cache($err_key);
             return false;
         }
 
@@ -441,6 +546,7 @@ class GitHubClient
         if (is_wp_error($result)) {
             $wp_filesystem->rmdir($temp_dir, true);
             $this->log_error('Failed to extract ZIP', array('error' => $result->get_error_message()));
+            $this->set_error_cache($err_key);
             return false;
         }
 
@@ -455,6 +561,7 @@ class GitHubClient
                 $this->log_error('Package header file not found in ZIP', array(
                     'expected' => $this->packageFile,
                 ));
+                $this->set_error_cache($err_key);
                 return false;
             }
         }
@@ -463,9 +570,11 @@ class GitHubClient
         $wp_filesystem->rmdir($temp_dir, true);
 
         if (!$release) {
+            $this->set_error_cache($err_key);
             return false;
         }
 
+        delete_transient($err_key);
         set_transient($cache_key, $release, $this->config['cache_duration']);
         return (object) $release;
     }

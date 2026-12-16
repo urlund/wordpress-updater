@@ -40,7 +40,7 @@ class GitHubPluginRepository extends AbstractGitHubRepository
     protected function init_hooks()
     {
         add_filter('plugins_api', array($this, 'plugins_api'), 20, 3);
-        add_filter('site_transient_update_plugins', array($this, 'site_transient_update_plugins'));
+        add_filter('pre_set_site_transient_update_plugins', array($this, 'pre_set_site_transient_update_plugins'));
         add_filter('upgrader_pre_download', array($this, 'upgrader_pre_download'), 10, 3);
         add_action('upgrader_process_complete', array($this, 'upgrader_process_complete'), 10, 2);
         add_action(
@@ -89,15 +89,21 @@ class GitHubPluginRepository extends AbstractGitHubRepository
         );
     }
 
-    public function site_transient_update_plugins($value)
+    public function pre_set_site_transient_update_plugins($transient)
     {
-        if (empty($value) || empty($value->checked)) {
-            return $value;
+        if (empty($transient)) {
+            $transient = new \stdClass();
+        }
+        if (!isset($transient->response) || !is_array($transient->response)) {
+            $transient->response = array();
+        }
+        if (!isset($transient->no_update) || !is_array($transient->no_update)) {
+            $transient->no_update = array();
         }
 
         $metadata = $this->client->get_metadata();
         if (empty($metadata)) {
-            return $value;
+            return $transient;
         }
 
         if (!function_exists('get_plugin_data')) {
@@ -106,14 +112,7 @@ class GitHubPluginRepository extends AbstractGitHubRepository
         $plugin_data = get_plugin_data(WP_PLUGIN_DIR . '/' . $this->plugin, false, false);
         $current_version = $plugin_data['Version'];
 
-        if (!isset($value->response) || !is_array($value->response)) {
-            $value->response = array();
-        }
-        if (!isset($value->no_update) || !is_array($value->no_update)) {
-            $value->no_update = array();
-        }
-
-        unset($value->response[$this->plugin], $value->no_update[$this->plugin]);
+        unset($transient->response[$this->plugin], $transient->no_update[$this->plugin]);
 
         $update_available = version_compare($current_version, $metadata->version, '<');
         $wp_compatible = empty($metadata->requires)
@@ -121,7 +120,7 @@ class GitHubPluginRepository extends AbstractGitHubRepository
 
         // no_update is required for the Enable auto-updates UI when current.
         if ($update_available && $wp_compatible) {
-            $value->response[$this->plugin] = (object) array(
+            $transient->response[$this->plugin] = (object) array(
                 'id' => 'github.com/' . $this->repository,
                 'slug' => $this->config['slug'],
                 'plugin' => $this->plugin,
@@ -135,7 +134,7 @@ class GitHubPluginRepository extends AbstractGitHubRepository
                 'upgrade_severity' => $metadata->upgrade_severity ?? 'info',
             );
         } else {
-            $value->no_update[$this->plugin] = (object) array(
+            $transient->no_update[$this->plugin] = (object) array(
                 'id' => 'github.com/' . $this->repository,
                 'slug' => $this->config['slug'],
                 'plugin' => $this->plugin,
@@ -152,7 +151,7 @@ class GitHubPluginRepository extends AbstractGitHubRepository
             );
         }
 
-        return $value;
+        return $transient;
     }
 
     public function upgrader_process_complete($upgrader, $options)

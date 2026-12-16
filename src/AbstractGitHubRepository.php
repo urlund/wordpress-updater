@@ -57,6 +57,7 @@ abstract class AbstractGitHubRepository
             'slug' => $slugDefault,
             'prefer_json' => true,
             'cache_duration' => 21600,
+            'error_cache_duration' => 900,
             'timeout' => 30,
             'max_file_size' => 52428800,
         );

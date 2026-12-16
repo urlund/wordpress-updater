@@ -184,6 +184,8 @@ GitHubThemeRepository::getInstance(
 
 Each GitHub release should include the versioned ZIP and `release.json` (what `wp-release --publish` uploads). The updater prefers `release.json`, then falls back to parsing the ZIP if `release.json` does not exist (slower).
 
+Private repositories need `auth` (a GitHub token). Update checks run when WordPress refreshes the update transient (not on every admin page read). Prefer shipping `release.json` so checks avoid downloading the ZIP; failed GitHub lookups are cached briefly (~15 minutes by default via `error_cache_duration`) to avoid stalling wp-admin.
+
 ---
 
 ## CLI tools
